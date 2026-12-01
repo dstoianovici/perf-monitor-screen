@@ -160,7 +160,20 @@ def set_autostart(enabled):
         return
     if enabled:
         script = Path(__file__).with_name("monitor_screen.py").resolve()
-        command = " ".join(desktop_exec_argument(arg) for arg in (sys.executable, str(script)))
+        arguments = (
+            "/usr/bin/systemd-run",
+            "--user",
+            "--unit=perf-monitor-screen.service",
+            "--description=Perf Monitor Screen",
+            "--property=PartOf=graphical-session.target",
+            "--service-type=exec",
+            "--collect",
+            "--expand-environment=no",
+            sys.executable,
+            str(script),
+            "--daemon",
+        )
+        command = " ".join(desktop_exec_argument(arg) for arg in arguments)
         write_atomic(
             path,
             "[Desktop Entry]\n"
@@ -168,6 +181,7 @@ def set_autostart(enabled):
             "Name=Perf Monitor Screen\n"
             f"Exec={command}\n"
             "Terminal=false\n"
+            "StartupNotify=false\n"
             f"{AUTOSTART_MARKER}\n",
         )
     elif entry is not None:

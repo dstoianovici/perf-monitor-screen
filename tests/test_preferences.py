@@ -1,12 +1,12 @@
 import io
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 from hardware import Sample
-from monitor_screen import main
+from monitor_screen import arguments, main
 from preferences import (
     Preferences,
     Theme,
@@ -60,12 +60,32 @@ class PreferencesTests(unittest.TestCase):
         self.assertTrue(autostart_enabled())
         entry = autostart_path().read_text()
         self.assertIn("Type=Application", entry)
+        self.assertIn('"/usr/bin/systemd-run" "--user" "--unit=perf-monitor-screen.service"', entry)
+        self.assertIn("--property=PartOf=graphical-session.target", entry)
         self.assertIn("monitor_screen.py", entry)
-        self.assertNotIn("--configure", entry)
+        self.assertIn('"--daemon"', entry)
+        self.assertIn("StartupNotify=false", entry)
         set_autostart(False)
         self.assertFalse(autostart_enabled())
         self.assertFalse(autostart_path().exists())
         set_autostart(False)
+
+    def test_existing_login_entry_is_upgraded_when_saved(self):
+        launcher = autostart_path()
+        launcher.parent.mkdir()
+        launcher.write_text(
+            "[Desktop Entry]\nType=Application\nExec=monitor_screen.py\n"
+            "X-PerfMonitorScreen-Managed=true\n"
+        )
+        self.assertTrue(autostart_enabled())
+        set_autostart(True)
+        self.assertIn("--unit=perf-monitor-screen.service", launcher.read_text())
+
+    def test_daemon_requires_fullscreen_dashboard(self):
+        self.assertTrue(arguments(["--daemon"])[1].daemon)
+        for option in ("--windowed", "--configure", "--list-monitors", "--print-stats"):
+            with self.subTest(option=option), self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                arguments(["--daemon", option])
 
     def test_login_entry_is_never_overwritten_if_externally_managed(self):
         launcher = autostart_path()

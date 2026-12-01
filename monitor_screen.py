@@ -21,6 +21,7 @@ def arguments(argv=None):
     modes.add_argument("--configure", action="store_true", help="open the graphical settings window")
     modes.add_argument("--list-monitors", action="store_true", help="list available displays and exit")
     modes.add_argument("--print-stats", action="store_true", help="print one JSON sample and exit")
+    modes.add_argument("--daemon", action="store_true", help="run fullscreen without a taskbar icon")
     parser.add_argument("--windowed", action="store_true", help="preview in a resizable window")
     parser.add_argument("--monitor", type=automatic, default=argparse.SUPPRESS,
                         help="connector, 1-based display number, or auto")
@@ -35,7 +36,10 @@ def arguments(argv=None):
                         help="fit the entire image or crop it to fill the screen")
     parser.add_argument("--gpu", type=automatic, default=argparse.SUPPRESS, metavar="PCI_ADDRESS",
                         help="PCI address of the GPU to monitor, or auto")
-    return parser, parser.parse_args(argv)
+    options = parser.parse_args(argv)
+    if options.daemon and options.windowed:
+        parser.error("--daemon requires fullscreen")
+    return parser, options
 
 
 def main(argv=None):
@@ -69,7 +73,12 @@ def main(argv=None):
         import gi
         gi.require_version("Gtk", "4.0")
         gi.require_version("Gdk", "4.0")
-        from gi.repository import Gdk, Gio, Gtk
+        from gi.repository import Gdk
+        if options.daemon:
+            # Ubuntu Wayland sessions can use the XWayland taskbar hint.
+            gi.require_version("GdkX11", "4.0")
+            Gdk.set_allowed_backends("x11")
+        from gi.repository import Gio, Gtk
         from dashboard import Dashboard, describe_monitor, find_monitor
         if options.configure:
             from settings_window import SettingsWindow
@@ -80,7 +89,9 @@ def main(argv=None):
     Gtk.init_check()
     display = Gdk.Display.get_default()
     if display is None:
-        print("No graphical display is available. Launch from your Linux desktop session.", file=sys.stderr)
+        message = ("Daemon mode requires an X11 or XWayland display." if options.daemon
+                   else "No graphical display is available. Launch from your Linux desktop session.")
+        print(message, file=sys.stderr)
         return 1
 
     if options.list_monitors:
@@ -98,7 +109,8 @@ def main(argv=None):
             parser.error(f"{error} Run --list-monitors or --configure.")
 
         def open_window(application):
-            Dashboard(application, display, target, preferences, paths, windowed=options.windowed)
+            Dashboard(application, display, target, preferences, paths,
+                      windowed=options.windowed, skip_taskbar=options.daemon)
 
     app = Gtk.Application(
         application_id="org.local.PerfMonitorScreen", flags=Gio.ApplicationFlags.NON_UNIQUE

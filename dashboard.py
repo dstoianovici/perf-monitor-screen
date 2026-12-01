@@ -20,6 +20,7 @@ PAGES = (
     ("Temperatures", (("CPU", "cpu_temperature"), ("GPU", "gpu_temperature"))),
     ("Memory", (("RAM", "ram"), ("VRAM", "vram"))),
     ("Utilization", (("CPU", "cpu_utilization"), ("GPU", "gpu_utilization"))),
+    ("Power", (("CPU", "cpu_power_watts"), ("GPU", "gpu_power_watts"))),
 )
 
 
@@ -112,6 +113,8 @@ def metric(field, value):
         return f"{value:.0f}°C", None, None
     if field.endswith("_utilization"):
         return f"{value:.0%}", None, value
+    if field.endswith("_power_watts"):
+        return f"{value:.1f} W", None, None
     return f"{value.used / 1024**3:.1f}", f"of {value.total / 1024**3:.1f} GiB", value.fraction
 
 
@@ -173,7 +176,8 @@ class MetricPage(Gtk.Widget):
 
 
 class Dashboard(Gtk.ApplicationWindow):
-    def __init__(self, app, display, target, preferences, paths, *, windowed=False):
+    def __init__(self, app, display, target, preferences, paths, *, windowed=False,
+                 skip_taskbar=False):
         super().__init__(application=app, title="Perf Monitor Screen")
         self.interval = preferences.interval
         self.add_css_class("monitor-dashboard")
@@ -215,6 +219,11 @@ class Dashboard(Gtk.ApplicationWindow):
         keys.connect("key-pressed", self.key_pressed)
         self.add_controller(keys)
         self.connect("close-request", self.close_dashboard)
+        if skip_taskbar:
+            # Load the X11 surface methods and set the hint before mapping the window.
+            from gi.repository import GdkX11
+            self.realize()
+            GdkX11.X11Surface.set_skip_taskbar_hint(self.get_surface(), True)
         if not windowed:
             self.set_cursor_from_name("none")
             if target is None:

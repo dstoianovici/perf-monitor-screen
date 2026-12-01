@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import gi
 from PIL import Image
 
-from dashboard import Dashboard, PAGES, draw_metrics
+from dashboard import Dashboard, PAGES, draw_metrics, metric
 from hardware import Memory, Sample
 from preferences import slide_paths
 
@@ -17,9 +17,16 @@ from gi.repository import Gtk, PangoCairo
 
 
 class DashboardTests(unittest.TestCase):
+    def test_power_page_shows_watts_and_handles_missing_sensors_independently(self):
+        sample = Sample(gpu_power_watts=0.0)
+        self.assertEqual(
+            [(label, metric(field, getattr(sample, field))) for label, field in dict(PAGES)["Power"]],
+            [("CPU", ("—", "Unavailable", None)), ("GPU", ("0.0 W", None, None))],
+        )
+
     def test_metric_pages_fit_cooler_screen_aspect_ratios(self):
         fonts = PangoCairo.FontMap.get_default().create_context()
-        sample = Sample(49, 57, Memory(4 * 1024**3, 16 * 1024**3), None, 0.41, 0.72)
+        sample = Sample(49, 57, Memory(4 * 1024**3, 16 * 1024**3), None, 0.41, 0.72, 65.3, 210.7)
         for width, height in [(1280, 480), (480, 480), (480, 800)]:
             for page in PAGES:
                 with self.subTest(size=(width, height), page=page[0]):

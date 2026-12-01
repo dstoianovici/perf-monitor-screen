@@ -1,9 +1,11 @@
 """Read Linux hardware statistics without requiring elevated privileges."""
 
 import csv
+import math
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,6 +26,7 @@ class Gpu:
     temperature: float | None
     vram: Memory | None
     utilization: float | None
+    power_watts: float | None = None
 
 
 @dataclass(frozen=True)
@@ -34,6 +37,8 @@ class Sample:
     vram: Memory | None = None
     cpu_utilization: float | None = None
     gpu_utilization: float | None = None
+    cpu_power_watts: float | None = None
+    gpu_power_watts: float | None = None
 
 
 def read_text(path):
@@ -89,6 +94,42 @@ def cpu_usage(previous, current):
     if total <= 0:
         return None
     return min(1.0, max(0.0, (total - idle) / total))
+
+
+class CpuPackagePower:
+    def __init__(self, sys_root):
+        powercap = sys_root / "class/powercap"
+        self.zones = []
+        # The MSR and MMIO interfaces can expose the same physical packages.
+        for driver in ("intel-rapl", "intel-rapl-mmio"):
+            self.zones = [
+                zone for zone in sorted(powercap.glob(f"{driver}:*"))
+                if re.fullmatch(r"package-\d+", read_text(zone / "name"))
+            ]
+            if self.zones:
+                break
+        self.previous = None
+
+    def sample(self):
+        energies = [integer(read_text(zone / "energy_uj")) for zone in self.zones]
+        if not energies or any(value is None or value < 0 for value in energies):
+            self.previous = None
+            return None
+        now = time.monotonic()
+        previous = self.previous
+        self.previous = now, energies
+        if previous is None or now <= previous[0]:
+            return None
+        total_uj = 0
+        for zone, before, after in zip(self.zones, previous[1], energies):
+            delta = after - before
+            if delta < 0:
+                maximum = integer(read_text(zone / "max_energy_range_uj"))
+                if maximum is None or maximum < before:
+                    return None
+                delta += maximum
+            total_uj += delta
+        return total_uj / 1_000_000 / (now - previous[0])
 
 
 def system_ram(meminfo):
@@ -152,18 +193,24 @@ def cpu_temperature(sys_root):
 
 def gpus_from_nvidia(output):
     for row in csv.reader(output.splitlines(), skipinitialspace=True):
-        if len(row) != 5:
+        if len(row) != 6:
             continue
         address = pci_address(row[0].strip())
         if address is None:
             continue
-        temperature, used, total, busy = (integer(value.strip()) for value in row[1:])
+        temperature, used, total, busy = (integer(value.strip()) for value in row[1:5])
+        try:
+            watts = float(row[5])
+        except ValueError:
+            watts = None
+        if watts is not None and (not math.isfinite(watts) or watts < 0):
+            watts = None
         utilization = percent_fraction(busy)
         vram = memory(used, total)
         if vram is not None:
             vram = Memory(vram.used * 1024**2, vram.total * 1024**2)
-        if temperature is not None or vram is not None or utilization is not None:
-            yield Gpu(address, temperature, vram, utilization)
+        if any(value is not None for value in (temperature, vram, utilization, watts)):
+            yield Gpu(address, temperature, vram, utilization, watts)
 
 
 def nvidia_gpus(command):
@@ -171,7 +218,7 @@ def nvidia_gpus(command):
         return []
     try:
         result = subprocess.run(
-            [command, "--query-gpu=pci.bus_id,temperature.gpu,memory.used,memory.total,utilization.gpu",
+            [command, "--query-gpu=pci.bus_id,temperature.gpu,memory.used,memory.total,utilization.gpu,power.draw",
              "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=0.8, check=True,
         )
@@ -186,18 +233,23 @@ def amd_gpu(device):
         integer(read_text(device / "mem_info_vram_used")),
         integer(read_text(device / "mem_info_vram_total")),
     )
-    readings = [
-        reading
-        for hwmon in (device / "hwmon").glob("hwmon*")
-        if read_text(hwmon / "name") == "amdgpu"
-        for reading in temperature_inputs(hwmon)
-    ]
+    readings = []
+    watts = None
+    for hwmon in (device / "hwmon").glob("hwmon*"):
+        if read_text(hwmon / "name") != "amdgpu":
+            continue
+        readings.extend(temperature_inputs(hwmon))
+        for channel in ("power1_average", "power1_input"):
+            microwatts = integer(read_text(hwmon / channel))
+            if microwatts is not None and microwatts >= 0:
+                watts = microwatts / 1_000_000
+                break
     preferred = dict(readings)
     temperature = preferred.get("edge", preferred.get("junction"))
     if temperature is None and readings:
         temperature = readings[0][1]
-    if temperature is not None or vram is not None or utilization is not None:
-        return Gpu(device.resolve().name, temperature, vram, utilization)
+    if any(value is not None for value in (temperature, vram, utilization, watts)):
+        return Gpu(device.resolve().name, temperature, vram, utilization, watts)
     return None
 
 
@@ -206,6 +258,7 @@ class HardwareMonitor:
         self.proc_root = proc_root
         self.sys_root = sys_root
         self.previous_cpu = None
+        self.cpu_power = CpuPackagePower(sys_root)
         self.gpu_address = gpu_address
 
         devices = [
@@ -232,6 +285,8 @@ class HardwareMonitor:
             vram=gpu.vram if gpu else None,
             cpu_utilization=utilization,
             gpu_utilization=gpu.utilization if gpu else None,
+            cpu_power_watts=self.cpu_power.sample(),
+            gpu_power_watts=gpu.power_watts if gpu else None,
         )
 
     def read_gpu(self):

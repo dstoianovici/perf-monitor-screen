@@ -1,8 +1,9 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from hardware import HardwareMonitor, Memory, cpu_counters, cpu_usage, gpus_from_nvidia
+from hardware import CpuPackagePower, HardwareMonitor, Memory, cpu_counters, cpu_usage, gpus_from_nvidia
 
 
 class HardwareTests(unittest.TestCase):
@@ -14,16 +15,51 @@ class HardwareTests(unittest.TestCase):
 
     def test_nvidia_dedicated_memory_and_unavailable_channels(self):
         cards = list(gpus_from_nvidia(
-            "00000000:01:00.0, [N/A], 512, 16384, 68\n"
-            "00000000:02:00.0, 37, [N/A], [N/A], [N/A]\n"
+            "00000000:01:00.0, [N/A], 512, 16384, 68, 123.45\n"
+            "00000000:02:00.0, 37, [N/A], [N/A], [N/A], [N/A]\n"
+            "00000000:03:00.0, [N/A], [N/A], [N/A], [N/A], 0.0\n"
         ))
         self.assertEqual(cards[0].address, "0000:01:00.0")
         self.assertIsNone(cards[0].temperature)
         self.assertEqual(cards[0].vram, Memory(512 * 1024**2, 16 * 1024**3))
         self.assertEqual(cards[0].utilization, 0.68)
+        self.assertEqual(cards[0].power_watts, 123.45)
         self.assertEqual(cards[1].temperature, 37)
         self.assertIsNone(cards[1].vram)
         self.assertIsNone(cards[1].utilization)
+        self.assertIsNone(cards[1].power_watts)
+        self.assertEqual(cards[2].power_watts, 0)
+
+    def test_package_power_uses_elapsed_time_and_handles_wrap_and_missing_readings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            powercap = root / "class/powercap"
+            for device, name, energy in [
+                ("intel-rapl:0", "package-0", 95_000_000),
+                ("intel-rapl:1", "package-1", 10_000_000),
+                ("intel-rapl:0:0", "core", 1_000_000),
+                ("intel-rapl-mmio:0", "package-0", 95_000_000),
+            ]:
+                zone = powercap / device
+                zone.mkdir(parents=True)
+                (zone / "name").write_text(name)
+                (zone / "energy_uj").write_text(str(energy))
+                (zone / "max_energy_range_uj").write_text("100000000")
+            first = powercap / "intel-rapl:0/energy_uj"
+            second = powercap / "intel-rapl:1/energy_uj"
+            sensor = CpuPackagePower(root)
+            with patch("hardware.time.monotonic", side_effect=[10, 12, 15, 16]):
+                self.assertIsNone(sensor.sample())
+                first.write_text("5000000")
+                second.write_text("60000000")
+                (powercap / "intel-rapl:0:0/energy_uj").write_text("9000000")
+                (powercap / "intel-rapl-mmio:0/energy_uj").write_text("5000000")
+                self.assertEqual(sensor.sample(), 30)
+                second.unlink()
+                self.assertIsNone(sensor.sample())
+                second.write_text("62000000")
+                self.assertIsNone(sensor.sample())
+                self.assertEqual(sensor.sample(), 0)
 
     def test_linux_sample_keeps_cpu_and_gpu_metrics_separate(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -44,6 +80,8 @@ class HardwareTests(unittest.TestCase):
                 gpu / "hwmon/hwmon1/name": "amdgpu\n",
                 gpu / "hwmon/hwmon1/temp1_label": "edge\n",
                 gpu / "hwmon/hwmon1/temp1_input": "44000\n",
+                gpu / "hwmon/hwmon1/power1_input": "3250000\n",
+                gpu / "hwmon/hwmon1/power1_average": "0\n",
             }
             for path, contents in files.items():
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -56,10 +94,16 @@ class HardwareTests(unittest.TestCase):
             first = monitor.sample()
             (root / "proc/stat").write_text("cpu 25 0 0 125 0 0 0 0\n")
             (gpu / "gpu_busy_percent").write_text("72\n")
+            (gpu / "hwmon/hwmon1/power1_average").unlink()
             second = monitor.sample()
             (gpu / "gpu_busy_percent").unlink()
+            (gpu / "hwmon/hwmon1/power1_input").write_text("unavailable")
             third = monitor.sample()
 
+        self.assertIsNone(first.cpu_power_watts)
+        self.assertEqual(first.gpu_power_watts, 0)
+        self.assertEqual(second.gpu_power_watts, 3.25)
+        self.assertIsNone(third.gpu_power_watts)
         self.assertIsNone(first.cpu_utilization)
         self.assertEqual(first.gpu_utilization, 0.0)
         self.assertEqual(second.cpu_utilization, 0.3)
