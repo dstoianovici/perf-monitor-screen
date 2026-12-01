@@ -25,6 +25,8 @@ sudo apt install python3-gi gir1.2-gtk-4.0 python3-pil
 Settings are stored in `~/.config/perf-monitor-screen/settings.json` by default
 and follow `XDG_CONFIG_HOME` when it is set.
 
+<img src="assets/configuration-gui.png" alt="Perf Monitor Screen configuration window" width="344">
+
 ## Launch automatically at login
 
 The dashboard starts when you sign in to your Ubuntu graphical desktop.
